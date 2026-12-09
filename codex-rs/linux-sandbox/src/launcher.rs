@@ -15,10 +15,11 @@ use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_sandboxing::find_system_bwrap_in_path;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum BubblewrapLauncher {
     System(SystemBwrapLauncher),
     Bundled(BundledBwrapLauncher),
+    Sealed(File),
     Unavailable,
 }
 
@@ -38,7 +39,11 @@ struct SystemBwrapCapabilities {
 
 static LAUNCHER: OnceLock<BubblewrapLauncher> = OnceLock::new();
 
-pub(crate) fn exec_bwrap(mut argv: Vec<String>, preserved_files: Vec<File>) -> ! {
+pub(crate) fn exec_bwrap(
+    mut argv: Vec<String>,
+    preserved_files: Vec<File>,
+    transparent_tcp: bool,
+) -> ! {
     if argv
         .iter()
         .take_while(|arg| arg.as_str() != "--")
@@ -53,9 +58,14 @@ pub(crate) fn exec_bwrap(mut argv: Vec<String>, preserved_files: Vec<File>) -> !
                 translate_legacy_bwrap_fd_mounts(&mut argv)
                     .unwrap_or_else(|error| panic!("invalid legacy bubblewrap fd mount: {error}"));
             }
-            exec_system_bwrap(&launcher.program, argv, preserved_files)
+            make_files_inheritable(&preserved_files);
+            if transparent_tcp {
+                crate::tcp_net_setup::exec_setup(launcher.program.as_path(), &argv[1..]);
+            }
+            exec_system_bwrap(&launcher.program, argv)
         }
         BubblewrapLauncher::Bundled(launcher) => launcher.exec(argv, preserved_files),
+        BubblewrapLauncher::Sealed(file) => bundled_bwrap::exec_file(file, argv, preserved_files),
         BubblewrapLauncher::Unavailable => {
             panic!(
                 "bubblewrap is unavailable: no system bwrap was found on PATH and no bundled \
@@ -135,6 +145,10 @@ fn translate_legacy_bwrap_fd_mounts(argv: &mut Vec<String>) -> Result<(), String
 pub(crate) fn initialize_bwrap_launcher(
     file_system_policy: &FileSystemSandboxPolicy,
     sandbox_policy_cwd: &Path,
+    require_system: bool,
+    bundled: Option<File>,
+    require_sealed_bundle: bool,
+    bundled_bwrap_rejected: bool,
 ) {
     LAUNCHER.get_or_init(|| {
         if let Some(path) = find_system_bwrap_in_path(file_system_policy, sandbox_policy_cwd)
@@ -143,6 +157,21 @@ pub(crate) fn initialize_bwrap_launcher(
             return BubblewrapLauncher::System(launcher);
         }
 
+        if require_system {
+            panic!("transparent TCP requires a supported distro bubblewrap on PATH");
+        }
+        if require_sealed_bundle {
+            let Some(bundled) = bundled else {
+                if bundled_bwrap_rejected {
+                    eprintln!("bundled bubblewrap digest mismatch");
+                    std::process::exit(
+                        crate::BUNDLED_BWRAP_DIGEST_VERIFICATION_FAILURE_EXIT_CODE,
+                    );
+                }
+                panic!("no supported system bubblewrap and no verified sealed copy of bundled bubblewrap");
+            };
+            return BubblewrapLauncher::Sealed(bundled);
+        }
         match bundled_bwrap::launcher() {
             Some(launcher) => BubblewrapLauncher::Bundled(launcher),
             None => BubblewrapLauncher::Unavailable,
@@ -193,7 +222,9 @@ fn system_bwrap_launcher_for_path_with_probe(
 pub(crate) fn preferred_bwrap_supports_argv0() -> bool {
     match preferred_bwrap_launcher() {
         BubblewrapLauncher::System(launcher) => launcher.supports_argv0,
-        BubblewrapLauncher::Bundled(_) | BubblewrapLauncher::Unavailable => true,
+        BubblewrapLauncher::Bundled(_)
+        | BubblewrapLauncher::Sealed(_)
+        | BubblewrapLauncher::Unavailable => true,
     }
 }
 
@@ -219,14 +250,7 @@ fn system_bwrap_capabilities(system_bwrap_path: &Path) -> Option<SystemBwrapCapa
     })
 }
 
-fn exec_system_bwrap(
-    program: &AbsolutePathBuf,
-    argv: Vec<String>,
-    preserved_files: Vec<File>,
-) -> ! {
-    // System bwrap runs across an exec boundary, so preserved fds must survive exec.
-    make_files_inheritable(&preserved_files);
-
+fn exec_system_bwrap(program: &AbsolutePathBuf, argv: Vec<String>) -> ! {
     let program_path = program.as_path().display().to_string();
     let program = CString::new(program.as_path().as_os_str().as_bytes())
         .unwrap_or_else(|err| panic!("invalid system bubblewrap path: {err}"));

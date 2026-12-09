@@ -16,6 +16,7 @@ use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthHeaders;
 use codex_login::AuthManager;
+use codex_login::AuthOwner;
 use codex_login::CodexAuth;
 use codex_login::auth::AgentIdentityAuth;
 use codex_login::auth::AgentIdentityAuthError;
@@ -24,6 +25,7 @@ use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::protocol::SessionSource;
 use codex_runtime_agent_instance::RuntimeAuth;
+use codex_runtime_agent_instance::RuntimeAuthError;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use http::HeaderMap;
 use http::HeaderValue;
@@ -208,10 +210,19 @@ struct AuthManagerAuthProvider {
     // Startup auth is only the account-scoped identity anchor. Request
     // headers always come from the current AuthManager snapshot below.
     expected_auth: CodexAuth,
+    expected_api_owner: Option<AuthOwner>,
 }
 
 impl AuthManagerAuthProvider {
     fn is_expected_auth(&self, auth: &CodexAuth) -> bool {
+        if self.expected_auth.is_api_key_auth() {
+            // API WIF has no ChatGPT account ID. Its owner survives token renewal
+            // only within the same service account, organization, and project.
+            return auth.is_api_key_auth()
+                && self.expected_api_owner.as_ref().is_some_and(|owner| {
+                    self.auth_manager.auth_owner_for(auth).as_ref() == Some(owner)
+                });
+        }
         auth.uses_codex_backend()
             && auth.get_account_id() == self.expected_auth.get_account_id()
             && auth.get_chatgpt_user_id() == self.expected_auth.get_chatgpt_user_id()
@@ -318,16 +329,22 @@ pub(crate) fn auth_manager_for_provider(
 ) -> Option<Arc<AuthManager>> {
     match provider.auth.clone() {
         Some(config) => {
-            let mut env = HashMap::new();
-            if provider.is_gcp()
-                && let Some(credential_file) = &provider.credential_file
-            {
-                env.insert(
-                    "GOOGLE_APPLICATION_CREDENTIALS".to_string(),
-                    credential_file.as_os_str().to_os_string(),
-                );
+            if provider.is_gcp() {
+                let mut env = HashMap::new();
+                if let Some(credential_file) = &provider.credential_file {
+                    env.insert(
+                        "GOOGLE_APPLICATION_CREDENTIALS".to_string(),
+                        credential_file.as_os_str().to_os_string(),
+                    );
+                }
+                Some(AuthManager::external_bearer_only_with_env(config, env))
+            } else {
+                Some(match auth_manager {
+                    Some(manager) => crate::shared_state::process_shared_state()
+                        .command_credentials(&config, &manager.runtime_config()),
+                    None => AuthManager::external_bearer_only(config),
+                })
             }
-            Some(AuthManager::external_bearer_only_with_env(config, env))
         }
         None => auth_manager,
     }
@@ -428,7 +445,7 @@ fn should_bootstrap_chatgpt_agent_identity(
         && matches!(auth, Some(CodexAuth::Chatgpt(_)))
 }
 
-fn bearer_auth_for_provider(
+pub(crate) fn bearer_auth_for_provider(
     provider: &ModelProviderInfo,
 ) -> codex_protocol::error::Result<Option<BearerAuthProvider>> {
     if let Some(api_key) = provider.api_key()? {
@@ -464,7 +481,7 @@ pub async fn auth_provider_for_request(
     auth: &CodexAuth,
     runtime: Option<&(Arc<RuntimeAuthManager>, RuntimeAuthMode)>,
     headers: &HeaderMap,
-) -> Result<ResolvedProviderAuth, AuthError> {
+) -> Result<ResolvedProviderAuth, RuntimeAuthError> {
     observe_auth_selection(runtime.map(|(_, mode)| *mode), "request", async {
         match runtime {
             Some((manager, mode)) => {
@@ -543,9 +560,15 @@ pub fn auth_provider_from_auth_manager(
     auth_manager: Arc<AuthManager>,
     expected_auth: &CodexAuth,
 ) -> SharedAuthProvider {
+    let expected_api_owner = if expected_auth.is_api_key_auth() {
+        auth_manager.auth_owner_for(expected_auth)
+    } else {
+        None
+    };
     Arc::new(AuthManagerAuthProvider {
         auth_manager,
         expected_auth: expected_auth.clone(),
+        expected_api_owner,
     })
 }
 

@@ -1,5 +1,5 @@
 //! Resolved Guardian evidence profiles, transcript admission and retention.
-//! Fixed sync keeps recent entries; elastic sync defers selection and text caps.
+//! Fixed sync keeps recent entries; elastic preparation defers selection and text caps.
 //! Async protects approvals/final answers and evicts
 //! in cacheable chunks. Hosts still own history snapshots and delivery cursors.
 //! Fixed mode may shorten historical authorization entries during budget recovery.
@@ -7,6 +7,7 @@
 //! The host selects line or JSON rendering; JSON keeps embedded headers inside text.
 
 use codex_protocol::protocol::TruncationPolicy;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::ContextBudgeting;
@@ -17,6 +18,8 @@ use crate::ConversationTranscriptConfig;
 use crate::ConversationTranscriptEntry;
 use crate::ConversationTranscriptEntryKind;
 use crate::ConversationTranscriptOptions;
+use crate::ElasticBudgetConfig;
+use crate::ElasticSection;
 use crate::PreparedTranscript;
 use crate::Retention;
 use crate::TranscriptContent;
@@ -24,12 +27,22 @@ use crate::TranscriptEntryLimits;
 use crate::TranscriptFormat;
 use crate::TranscriptRetentionConfig;
 use crate::TruncationObservation;
+use crate::budget::ByteCount;
 use crate::transcript_record::TranscriptRecord;
 
 use self::window::TranscriptWindow;
 mod window;
 
 const MIN_RECENT_TOOL_ENTRIES: usize = 5;
+const TRANSCRIPT_MESSAGE: &str = "transcript_message";
+const TRANSCRIPT_TOOL: &str = "transcript_tool";
+
+impl TruncationObservation {
+    /// Whether the fixed transcript window omitted a whole message or tool entry.
+    pub fn is_omitted_transcript_entry(&self) -> bool {
+        self.retained_bytes == 0 && matches!(self.component, TRANSCRIPT_MESSAGE | TRANSCRIPT_TOOL)
+    }
+}
 
 /// Request-local policy resolved from the consumer's model and configuration.
 /// Registry scope follows `target`; fixed preparation applies its legacy caps and retention.
@@ -57,7 +70,10 @@ struct TranscriptEntry {
     tokens: usize,
     original_bytes: usize,
     retained_bytes: usize,
+    // Native replacements need the final framing before their size is known.
+    removed_text_bytes: Option<usize>,
     source: Option<codex_history::RetainedSource>,
+    tool_priority: BudgetPriority,
 }
 
 impl ContextProfile {
@@ -72,6 +88,7 @@ impl ContextProfile {
                     include_tool_outputs: true,
                     include_reasoning: false,
                     native_multi_agent_namespace: None,
+                    frame_native_agent_actions: false,
                 },
                 entry_limits: TranscriptEntryLimits {
                     message_tokens: 5_000,
@@ -99,6 +116,7 @@ impl ContextProfile {
                     include_tool_outputs: true,
                     include_reasoning: false,
                     native_multi_agent_namespace: None,
+                    frame_native_agent_actions: false,
                 },
                 entry_limits: TranscriptEntryLimits {
                     message_tokens: 2_000,
@@ -124,22 +142,30 @@ impl ContextProfile {
         entry_number_offset: usize,
     ) -> PreparedTranscript {
         self.prepare_transcript_for_budgeting(
-            transcript_entries,
+            transcript_entries.iter().map(Cow::Borrowed),
             entry_number_offset,
             ContextBudgeting::Fixed,
+            /*elastic*/ None,
         )
     }
 
-    pub(super) fn prepare_transcript_for_budgeting(
+    pub(super) fn prepare_transcript_for_budgeting<'a>(
         &self,
-        transcript_entries: &[ConversationTranscriptEntry],
+        transcript_entries: impl IntoIterator<Item = Cow<'a, ConversationTranscriptEntry>>,
         entry_number_offset: usize,
         budgeting: ContextBudgeting,
+        elastic: Option<&ElasticBudgetConfig>,
     ) -> PreparedTranscript {
+        let reserve_audio = elastic.is_some_and(|config| {
+            config
+                .sections
+                .contains_key(&ElasticSection::TranscriptAudio)
+        });
         let entries = transcript_entries
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(index, entry)| {
+                let entry = entry.as_ref();
                 let kind = match &entry.kind {
                     ConversationTranscriptEntryKind::User => TranscriptEntryKind::User,
                     ConversationTranscriptEntryKind::Developer => {
@@ -149,9 +175,13 @@ impl ContextProfile {
                         TranscriptEntryKind::ProtectedMessage
                     }
                     ConversationTranscriptEntryKind::Assistant
+                    | ConversationTranscriptEntryKind::UserAudioTranscript(_)
                     | ConversationTranscriptEntryKind::Reasoning => TranscriptEntryKind::Message,
-                    ConversationTranscriptEntryKind::ToolCall(_)
+                    ConversationTranscriptEntryKind::SelectedExecOutput
+                    | ConversationTranscriptEntryKind::ToolCall(_)
+                    | ConversationTranscriptEntryKind::EnclosingToolCall(_)
                     | ConversationTranscriptEntryKind::ToolOutput(_)
+                    | ConversationTranscriptEntryKind::ToolAudioTranscript(_)
                     | ConversationTranscriptEntryKind::NodeReplToolOutput(_) => {
                         TranscriptEntryKind::Tool
                     }
@@ -164,7 +194,6 @@ impl ContextProfile {
                 let retained_source = entry.retained_source.as_ref().filter(|source| {
                     entry.kind == ConversationTranscriptEntryKind::User
                         && (budgeting == ContextBudgeting::Elastic
-                            || self.target == ContextTarget::Async
                             || source.rendered_bytes
                                 <= TruncationPolicy::Tokens(
                                     crate::retained_instructions::MAX_INSTRUCTION_TOKENS,
@@ -184,12 +213,11 @@ impl ContextProfile {
                         TruncationPolicy::Bytes(record.rendered().text_bytes).token_budget();
                     (TranscriptContent::Record(record), tokens, text.len())
                 };
-                let content =
-                    if self.target == ContextTarget::Sync && budgeting == ContextBudgeting::Fixed {
-                        prepare_sync_content(entry, &self.transcript.entry_limits)
-                    } else {
-                        std::borrow::Cow::Borrowed(&entry.content)
-                    };
+                let (content, removed_text_bytes) = if budgeting == ContextBudgeting::Fixed {
+                    prepare_fixed_content(entry, self)
+                } else {
+                    (Cow::Borrowed(&entry.content), None)
+                };
                 let (content, tokens, retained_bytes) = match content.as_ref() {
                     TranscriptContent::Text(text) => prepare_text(text),
                     TranscriptContent::ScheduledMessage(message) => prepare_text(&message.text),
@@ -206,7 +234,15 @@ impl ContextProfile {
                     content,
                     original_bytes: entry.original_bytes,
                     retained_bytes,
+                    removed_text_bytes,
                     source: retained_source.map(|retained| retained.source.clone()),
+                    tool_priority: match (&entry.kind, budgeting) {
+                        (
+                            ConversationTranscriptEntryKind::SelectedExecOutput,
+                            ContextBudgeting::Elastic,
+                        ) => BudgetPriority::SelectedExecResult,
+                        _ => BudgetPriority::Tool,
+                    },
                 }
             })
             .collect::<Vec<_>>();
@@ -222,7 +258,7 @@ impl ContextProfile {
             }
         }
         match (self.target, budgeting) {
-            (ContextTarget::Sync, ContextBudgeting::Elastic) => {}
+            (ContextTarget::Sync | ContextTarget::Async, ContextBudgeting::Elastic) => {}
             (ContextTarget::Sync, ContextBudgeting::Fixed) => {
                 let mut message_tokens = authorization_tokens;
                 let mut tool_tokens = 0usize;
@@ -250,7 +286,7 @@ impl ContextProfile {
                     }
                 }
             }
-            (ContextTarget::Async, _) => {
+            (ContextTarget::Async, ContextBudgeting::Fixed) => {
                 let available = self
                     .retention
                     .max_message_transcript_tokens
@@ -268,6 +304,12 @@ impl ContextProfile {
             && included.iter().any(|included| !included))
         .then(|| crate::transcript::TRANSCRIPT_OMISSION_NOTICE.to_owned());
         let mut truncations = Vec::new();
+        let mut truncated = crate::TruncatedBytes::default();
+        let first_kept = included.iter().position(|keep| *keep);
+        // When the window removes the first entry, the new first record also loses
+        // its leading separator. Charge that byte once to the removed prefix.
+        let loses_separator = first_kept
+            .is_some_and(|i| i > 0 && matches!(entries[i].content, TranscriptContent::Record(_)));
         let mut items: Vec<_> = entries
             .into_iter()
             .enumerate()
@@ -276,9 +318,30 @@ impl ContextProfile {
                     TranscriptEntryKind::User => "transcript_user",
                     TranscriptEntryKind::ManualApproval
                     | TranscriptEntryKind::ProtectedMessage
-                    | TranscriptEntryKind::Message => "transcript_message",
-                    TranscriptEntryKind::Tool => "transcript_tool",
+                    | TranscriptEntryKind::Message => TRANSCRIPT_MESSAGE,
+                    TranscriptEntryKind::Tool => TRANSCRIPT_TOOL,
                 };
+                // User and approval entries bypass fixed limits. A shorter heartbeat
+                // reference, for example, is deduplication rather than a budget cut.
+                if self.target == ContextTarget::Sync && budgeting == ContextBudgeting::Fixed
+                    && !matches!(entry.kind, TranscriptEntryKind::User | TranscriptEntryKind::ManualApproval)
+                {
+                    let section = if entry.kind == TranscriptEntryKind::Tool {
+                        ElasticSection::TranscriptTools
+                    } else {
+                        ElasticSection::TranscriptMessages
+                    };
+                    let rendered = match &entry.content {
+                        TranscriptContent::Record(record) => record.sync_bytes(if index == 0 || Some(index) == first_kept { "" } else { "\n" }),
+                        _ => entry.retained_bytes,
+                    };
+                    let removed = entry.removed_text_bytes.unwrap_or_else(|| entry.original_bytes.saturating_sub(rendered));
+                    crate::truncation::add_bytes(&mut truncated.per_item, section, removed);
+                    if !included[index] {
+                        let removed = rendered.saturating_add(usize::from(index == 0 && loses_separator));
+                        crate::truncation::add_bytes(&mut truncated.holistic, section, removed);
+                    }
+                }
                 let retained_bytes = if included[index] {
                     entry.retained_bytes
                 } else {
@@ -310,11 +373,17 @@ impl ContextProfile {
                             }
                         }
                         TranscriptEntryKind::ProtectedMessage => Budgeted::required(entry.content),
+                        TranscriptEntryKind::Message | TranscriptEntryKind::Tool
+                            if reserve_audio
+                                && matches!(&entry.content, TranscriptContent::Record(record) if record.is_audio_transcript) =>
+                        {
+                            Budgeted::optional(entry.content, BudgetPriority::AudioTranscript)
+                        }
                         TranscriptEntryKind::Message => {
                             Budgeted::optional(entry.content, BudgetPriority::Commentary)
                         }
                         TranscriptEntryKind::Tool => {
-                            Budgeted::optional(entry.content, BudgetPriority::Tool)
+                            Budgeted::optional(entry.content, entry.tool_priority)
                         }
                     })
                 } else {
@@ -337,15 +406,17 @@ impl ContextProfile {
             items,
             omission_note,
             truncations,
+            truncated,
         }
     }
 }
 
-/// Bounds sync content before rendering or calculating retention costs.
-fn prepare_sync_content<'a>(
+/// Applies legacy entry caps before rendering or calculating fixed retention costs.
+fn prepare_fixed_content<'a>(
     entry: &'a crate::ConversationTranscriptEntry,
-    limits: &crate::TranscriptEntryLimits,
-) -> std::borrow::Cow<'a, TranscriptContent> {
+    profile: &ContextProfile,
+) -> (Cow<'a, TranscriptContent>, Option<usize>) {
+    let limits = &profile.transcript.entry_limits;
     let text = match &entry.content {
         TranscriptContent::Text(text) => text.as_str(),
         TranscriptContent::ScheduledMessage(message) => message.text.as_str(),
@@ -360,27 +431,47 @@ fn prepare_sync_content<'a>(
                         > limits
                             .tool_tokens
                             .min(crate::MAX_TEXT_PART_ESTIMATED_TOKENS);
-            return if entry.original_bytes > limit || tool_call_too_large {
-                std::borrow::Cow::Owned(TranscriptContent::Text(
+            let message_too_large = entry.original_bytes > limit
+                && (profile.target == ContextTarget::Sync
+                    || !matches!(entry.kind, ConversationTranscriptEntryKind::ToolCall(_)));
+            let content = if message_too_large || tool_call_too_large {
+                Cow::Owned(TranscriptContent::Text(
                     crate::transcript::TRANSCRIPT_OMISSION_NOTICE.to_owned(),
                 ))
             } else {
-                std::borrow::Cow::Borrowed(&entry.content)
+                Cow::Borrowed(&entry.content)
             };
+            return (content, None);
         }
     };
     let tokens = match &entry.kind {
         ConversationTranscriptEntryKind::ToolCall(_)
-        | ConversationTranscriptEntryKind::ToolOutput(_) => limits.tool_tokens,
+        | ConversationTranscriptEntryKind::EnclosingToolCall(_)
+        | ConversationTranscriptEntryKind::ToolOutput(_)
+        | ConversationTranscriptEntryKind::ToolAudioTranscript(_) => limits.tool_tokens,
         ConversationTranscriptEntryKind::Assistant
         | ConversationTranscriptEntryKind::ProtectedAssistant
+        | ConversationTranscriptEntryKind::UserAudioTranscript(_)
         | ConversationTranscriptEntryKind::Reasoning => limits.message_tokens,
         ConversationTranscriptEntryKind::NodeReplToolOutput(_) => limits.node_repl_output_tokens,
+        ConversationTranscriptEntryKind::SelectedExecOutput => limits.tool_tokens,
         ConversationTranscriptEntryKind::User | ConversationTranscriptEntryKind::Developer => {
-            return std::borrow::Cow::Borrowed(&entry.content);
+            return (Cow::Borrowed(&entry.content), Some(0));
         }
     };
-    std::borrow::Cow::Owned(TranscriptContent::Text(crate::truncate_text(text, tokens)))
+    let capped = crate::truncate_text(text, tokens);
+    // Only the body changes under a text cap. Count JSON escaping without
+    // allocating a second, potentially unbounded, rendered record.
+    let removed = if profile.target == ContextTarget::Sync
+        && profile.transcript_format == TranscriptFormat::Json
+        && capped != text
+    {
+        let encoded = |text: &str| ByteCount::measure(|out| serde_json::to_writer(out, text));
+        encoded(text).saturating_sub(encoded(&capped))
+    } else {
+        text.len().saturating_sub(capped.len())
+    };
+    (Cow::Owned(TranscriptContent::Text(capped)), Some(removed))
 }
 
 #[derive(Clone, PartialEq)]
@@ -400,60 +491,56 @@ impl From<codex_history::Heartbeat<'_>> for HeartbeatInstruction {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct HeartbeatReferences {
-    versions: HashMap<String, (String, usize)>,
-}
-
-impl HeartbeatReferences {
-    /// Returns whether the representation no longer proves complete source delivery.
-    pub(crate) fn prepare(
-        &mut self,
-        heartbeat: Option<&HeartbeatInstruction>,
-        text: &mut String,
-        number: usize,
-    ) -> bool {
-        let Some(heartbeat) = heartbeat else {
-            self.versions.clear();
-            return false;
+/// Scans the complete snapshot for reference targets, borrowing unchanged suffix entries.
+pub(super) fn prepare_heartbeats(
+    entries: &[ConversationTranscriptEntry],
+    offset: usize,
+) -> impl Iterator<Item = Cow<'_, ConversationTranscriptEntry>> {
+    // An empty delta needs neither heartbeat state nor a copy of previous entries.
+    let entries = if offset == entries.len() {
+        &[]
+    } else {
+        entries
+    };
+    let mut versions = HashMap::new();
+    entries.iter().enumerate().filter_map(move |(index, entry)| {
+        let reference = match &entry.content {
+            TranscriptContent::ScheduledMessage(message) => match &message.heartbeat {
+                Some(heartbeat) => match versions.get(heartbeat.automation_id.as_str()) {
+                    Some((instructions, previous)) if *instructions == heartbeat.instructions => {
+                        Some((heartbeat, *previous))
+                    }
+                    _ => {
+                        versions.insert(heartbeat.automation_id.as_str(), (heartbeat.instructions.as_str(), index + 1));
+                        None
+                    }
+                },
+                None => {
+                    versions.clear();
+                    None
+                }
+            },
+            _ => None,
         };
-        match self.versions.get(&heartbeat.automation_id) {
-            Some((instructions, previous)) if *instructions == heartbeat.instructions => {
+        if index < offset {
+            return None;
+        }
+        Some(match reference {
+            Some((heartbeat, previous)) => {
                 let automation_id = &heartbeat.automation_id;
                 let timestamp = &heartbeat.timestamp;
-                *text = format!(
-                    "Scheduled automation {automation_id} ran at {timestamp}. Instructions unchanged from transcript entry [{previous}]; this is a replay of that earlier instruction, not a new human instruction. If the referenced instructions are unavailable, do not infer authorization from this reference."
-                );
-                true
+                Cow::Owned(ConversationTranscriptEntry {
+                    kind: entry.kind.clone(),
+                    content: TranscriptContent::Text(format!(
+                        "Scheduled automation {automation_id} ran at {timestamp}. Instructions unchanged from transcript entry [{previous}]; this is a replay of that earlier instruction, not a new human instruction. If the referenced instructions are unavailable, do not infer authorization from this reference."
+                    )),
+                    original_bytes: entry.original_bytes,
+                    retained_source: None,
+                })
             }
-            _ => {
-                self.versions.insert(
-                    heartbeat.automation_id.clone(),
-                    (heartbeat.instructions.clone(), number),
-                );
-                false
-            }
-        }
-    }
-}
-
-/// Runs over the complete collected transcript so delta references keep their old targets.
-pub(super) fn prepare_sync_heartbeats(context: &mut crate::CollectedContext) {
-    for section in &mut context.sections {
-        let crate::ContextSection::ConversationTranscript { items } = section else {
-            continue;
-        };
-        let mut references = HeartbeatReferences::default();
-        for (index, entry) in items.iter_mut().enumerate() {
-            let crate::TranscriptContent::ScheduledMessage(message) = &mut entry.content else {
-                continue;
-            };
-            if references.prepare(message.heartbeat.as_ref(), &mut message.text, index + 1) {
-                entry.retained_source = None;
-            }
-            entry.content = crate::TranscriptContent::Text(std::mem::take(&mut message.text));
-        }
-    }
+            None => Cow::Borrowed(entry),
+        })
+    })
 }
 
 #[cfg(test)]

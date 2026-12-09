@@ -6,6 +6,27 @@ use pretty_assertions::assert_eq;
 use super::*;
 
 #[test]
+fn normalized_samples_preserve_the_exact_combined_pcm_limit() {
+    let first = normalized_samples(
+        /*ticks*/ 8_000_005, /*numerator*/ 1, /*denominator*/ 24_000,
+    );
+    let second = normalized_samples(
+        /*ticks*/ 25_554_427, /*numerator*/ 1, /*denominator*/ 24_000,
+    );
+    assert_eq!((first + second) * 2, 64 * 1024 * 1024);
+    assert_eq!(
+        normalized_samples(
+            /*ticks*/ 3, /*numerator*/ 1, /*denominator*/ 48_000
+        ),
+        2
+    );
+    assert_eq!(
+        normalized_samples(u64::MAX, u32::MAX, /*denominator*/ 1),
+        u64::MAX
+    );
+}
+
+#[test]
 fn preparation_canonicalizes_data_urls_and_rejects_remote_urls() {
     let mut items = vec![ResponseItem::Message {
         status: None,
@@ -131,12 +152,12 @@ fn preparation_replaces_only_failed_tool_audio_and_preserves_metadata() {
                 FunctionCallOutputContentItem::InputText {
                     text: "before".to_string(),
                 },
-                FunctionCallOutputContentItem::InputAudio {
-                    audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
-                },
-                FunctionCallOutputContentItem::InputAudio {
-                    audio_url: "data:audio/wav,not-base64".to_string(),
-                },
+                FunctionCallOutputContentItem::inline_audio(
+                    "data:audio/wav;base64,YXVkaW8=".to_string(),
+                ),
+                FunctionCallOutputContentItem::inline_audio(
+                    "data:audio/wav,not-base64".to_string(),
+                ),
             ]),
             success: Some(true),
         },
@@ -157,9 +178,9 @@ fn preparation_replaces_only_failed_tool_audio_and_preserves_metadata() {
                     FunctionCallOutputContentItem::InputText {
                         text: "before".to_string(),
                     },
-                    FunctionCallOutputContentItem::InputAudio {
-                        audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
-                    },
+                    FunctionCallOutputContentItem::inline_audio(
+                        "data:audio/wav;base64,YXVkaW8=".to_string()
+                    ),
                     FunctionCallOutputContentItem::InputText {
                         text: "audio content omitted because it could not be processed".to_string(),
                     },
@@ -208,5 +229,15 @@ fn file_audio_uses_the_measured_length_or_the_full_file_budget() {
         (Some(Duration::MAX), 12_000),
     ] {
         assert_eq!(super::estimate_file_audio_tokens(duration), expected);
+    }
+}
+
+#[test]
+fn audio_data_url_encodes_all_padding_lengths_directly_into_the_url() {
+    for (bytes, expected) in [(b"a".as_slice(), "YQ=="), (b"ab", "YWI="), (b"abc", "YWJj")] {
+        assert_eq!(
+            super::audio_data_url("audio/wav", bytes),
+            format!("data:audio/wav;base64,{expected}")
+        );
     }
 }

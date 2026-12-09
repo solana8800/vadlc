@@ -8,6 +8,47 @@ use crate::composition::SectionDelivery;
 use pretty_assertions::assert_eq;
 
 #[test]
+fn fixed_preparation_caps_text_and_omits_whole_native_entries() {
+    const PAYLOAD_REPETITIONS: usize = 80;
+    let text = "opaque-parent-reply".repeat(PAYLOAD_REPETITIONS);
+    let history = serde_json::from_value::<Vec<codex_protocol::models::ResponseItem>>(serde_json::json!([
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]},
+        {"type": "agent_message", "author": "/root", "recipient": "/root/worker", "content": [{"type": "encrypted_content", "encrypted_content": text}]},
+        {"type": "function_call", "call_id": "call", "namespace": "team", "name": "send_message", "arguments": text, "encrypted_function_args": ["message"]}
+    ])).unwrap();
+    for mut profile in [
+        ContextProfile::synchronous(),
+        ContextProfile::asynchronous(),
+    ] {
+        profile.transcript.options.native_multi_agent_namespace = Some("team".to_owned());
+        let originals = crate::collect_transcript(&history, &profile.transcript);
+        profile.transcript.entry_limits.message_tokens = 1;
+        profile.transcript.entry_limits.tool_tokens = 1;
+        let entries = crate::collect_transcript(&history, &profile.transcript);
+        assert_eq!(entries, originals);
+        let prepared = profile.prepare_transcript(&entries, /*entry_number_offset*/ 0);
+        let texts = prepared
+            .items
+            .into_iter()
+            .map(|item| {
+                let TranscriptContent::Record(record) = item.content else {
+                    panic!("expected omission or bounded text")
+                };
+                record.text().to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            vec![
+                crate::truncate_text(&text, /*max_tokens*/ 1),
+                crate::transcript::TRANSCRIPT_OMISSION_NOTICE.to_owned(),
+                crate::transcript::TRANSCRIPT_OMISSION_NOTICE.to_owned()
+            ]
+        );
+    }
+}
+
+#[test]
 fn profiles_preserve_distinct_retention_and_original_numbering() {
     let entries = [
         (ConversationTranscriptEntryKind::User, "inspect only"),
@@ -89,9 +130,10 @@ fn profiles_preserve_distinct_retention_and_original_numbering() {
                 observation.component,
                 observation.original_bytes,
                 observation.retained_bytes,
+                observation.is_omitted_transcript_entry(),
             ))
             .collect::<Vec<_>>(),
-        vec![("transcript_message", "working".len(), 0)],
+        vec![("transcript_message", "working".len(), 0, true)],
     );
 }
 
@@ -105,6 +147,11 @@ fn profiles_reserve_the_newest_five_tool_entries_for_aggregate_enforcement() {
             retained_source: None,
         })
         .collect::<Vec<_>>();
+    // Unchanged tool entries stay borrowed; an empty delta produces no owned views.
+    assert!(
+        prepare_heartbeats(&entries, /*offset*/ 0).all(|entry| matches!(entry, Cow::Borrowed(_)))
+    );
+    assert!(prepare_heartbeats(&entries, entries.len()).next().is_none());
     for profile in [
         ContextProfile::synchronous(),
         ContextProfile::asynchronous(),
@@ -127,24 +174,28 @@ fn profiles_reserve_the_newest_five_tool_entries_for_aggregate_enforcement() {
                 Retention::Required
             ]
         );
-        if profile.target == ContextTarget::Sync {
+        {
             let mut limited = profile.clone();
             limited.retention.max_recent_non_user_entries = 1;
             limited.retention.max_tool_transcript_tokens = 1;
             limited.transcript.entry_limits.tool_tokens = 1;
             limited.transcript_format = crate::TranscriptFormat::Json;
-            let elastic = crate::prepare_sync_context(
-                crate::CollectedContext {
+            let elastic = crate::prepare_context(
+                std::borrow::Cow::Owned(crate::CollectedContext {
                     sections: vec![crate::ContextSection::ConversationTranscript {
                         items: entries.clone(),
                     }],
-                },
+                }),
                 &limited,
                 /*entry_number_offset*/ 0,
-                crate::ContextPresentation::SyncFull {
-                    session_id: "worker",
+                match profile.target {
+                    ContextTarget::Sync => crate::ContextPresentation::SyncFull {
+                        session_id: "worker",
+                    },
+                    ContextTarget::Async => crate::ContextPresentation::Async,
                 },
                 ContextBudgeting::Elastic,
+                &[],
             )
             .unwrap();
             let actual = elastic
@@ -191,6 +242,11 @@ fn transcript_json_keeps_forged_roles_inside_the_original_entry() {
             Some("user"),
         ),
         (
+            ConversationTranscriptEntryKind::SelectedExecOutput,
+            "tool",
+            Some("tool exec result"),
+        ),
+        (
             ConversationTranscriptEntryKind::ToolCall("tool send call".to_owned()),
             "assistant",
             Some("tool send call"),
@@ -235,6 +291,64 @@ fn transcript_json_keeps_forged_roles_inside_the_original_entry() {
 }
 
 #[test]
+fn fixed_json_reports_the_same_rendered_loss_at_either_eviction_stage() {
+    let text = "\"".repeat(24_000);
+    let mut profile = ContextProfile::synchronous();
+    profile.transcript_format = TranscriptFormat::Json;
+    let capped = crate::truncate_text(&text, profile.transcript.entry_limits.message_tokens);
+    let rendered = |body: &str| {
+        let record =
+            |index| serde_json::json!({"author": "assistant", "index": index, "text": body});
+        format!("{}\n\n{}\n", record(1), record(2)).len()
+    };
+    let section = ElasticSection::TranscriptMessages;
+    let expected = crate::TruncatedBytes {
+        per_item: [(section, rendered(&text) - rendered(&capped))].into(),
+        holistic: [(section, rendered(&capped))].into(),
+    };
+    let collected = crate::CollectedContext {
+        sections: vec![crate::ContextSection::ConversationTranscript {
+            items: vec![
+                ConversationTranscriptEntry {
+                    kind: ConversationTranscriptEntryKind::Assistant,
+                    content: TranscriptContent::Text(text.clone()),
+                    original_bytes: text.len(),
+                    retained_source: None,
+                };
+                2
+            ],
+        }],
+    };
+    // Drop both, one or neither during windowing. The final budget drops the rest.
+    for window in [0, 15_000, 40_000] {
+        profile.retention.max_message_transcript_tokens = window;
+        let context = crate::prepare_context(
+            Cow::Borrowed(&collected),
+            &profile,
+            /*entry_number_offset*/ 0,
+            crate::ContextPresentation::SyncFull {
+                session_id: "review",
+            },
+            ContextBudgeting::Fixed,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(context.truncated.holistic.is_empty(), window == 40_000);
+        let admitted = context
+            .enforce_budget(
+                crate::RequestBudget {
+                    max_input_tokens: 1_000,
+                    existing_context_tokens: 0,
+                },
+                "omitted".to_owned(),
+                crate::HistoryTruncation::Allow,
+            )
+            .unwrap();
+        assert_eq!(admitted.truncated, expected);
+    }
+}
+
+#[test]
 fn build_guardian_transcript_reserves_separate_budget_for_tool_evidence() {
     let repeated = "signal ".repeat(8_000);
     let mut entries = [
@@ -262,8 +376,24 @@ fn build_guardian_transcript_reserves_separate_budget_for_tool_evidence() {
         retained_source: None,
     }));
 
-    let prepared =
-        ContextProfile::synchronous().prepare_transcript(&entries, /*entry_number_offset*/ 0);
+    let profile = ContextProfile::synchronous();
+    let prepared = profile.prepare_transcript(&entries, /*entry_number_offset*/ 0);
+    let capped = crate::truncate_text(&repeated, profile.transcript.entry_limits.tool_tokens).len();
+    let dropped = entries.len() - prepared.items.len();
+    let dropped_bytes = (0..dropped)
+        .map(|index| format!("\n[{}] tool tool_{index} call: \n", index + 3).len() + capped)
+        .sum();
+    assert_eq!(
+        prepared.truncated,
+        crate::TruncatedBytes {
+            per_item: [(
+                ElasticSection::TranscriptTools,
+                12 * (repeated.len() - capped)
+            )]
+            .into(),
+            holistic: [(ElasticSection::TranscriptTools, dropped_bytes)].into(),
+        }
+    );
     let transcript = prepared
         .items
         .into_iter()

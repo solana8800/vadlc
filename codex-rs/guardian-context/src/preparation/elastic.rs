@@ -1,6 +1,7 @@
 //! Applies configured section text caps exactly once before allocation.
 //! Supporting records remain candidates after truncation. Framing, exact actions,
-//! images and opaque native payloads stay whole. Selection cannot change prepared bytes.
+//! permissions, images and opaque native payloads stay whole. Verified answers that exceed their
+//! entry cap are omitted whole. Selection cannot change prepared bytes.
 
 use crate::ComposedContext;
 use crate::ElasticBudgetConfig;
@@ -22,7 +23,7 @@ impl ComposedContext {
     /// can only select whole entries, so later grants cannot change their text.
     /// Omitted groups inherit the same defaults used by allocation.
     /// The existing minimum marker/framing is retained when the cap cannot hold it.
-    /// Entry preparation never selects items; allocation selects whole supporting records.
+    /// Oversized verified answers leave an omission notice; allocation selects the remaining records.
     pub fn prepare_elastic_entries(
         mut self,
         config: &ElasticBudgetConfig,
@@ -32,10 +33,6 @@ impl ComposedContext {
             if matches!(section.id, "intro" | "budget_omission") {
                 continue;
             }
-            let limit = |retention| {
-                allocation_section(section.id, retention)
-                    .map(|group| config.section_limits(group).max_section_entry_tokens())
-            };
             match &mut section.delivery {
                 // Sync native deliveries carry opaque payloads and stay whole.
                 SectionDelivery::Message(_) => {}
@@ -51,7 +48,9 @@ impl ComposedContext {
                         )));
                     }
                     for item in items {
-                        let maximum = limit(item.retention)?;
+                        item.protected |= section.id == "permissions";
+                        let group = allocation_section(section.id, item.retention)?;
+                        let maximum = config.section_limits(group).max_section_entry_tokens();
                         let original_tokens = section_content_tokens(&item.content);
                         if item.protected
                             || matches!(
@@ -67,6 +66,20 @@ impl ComposedContext {
                             continue;
                         }
                         let original_bytes = item.content.evidence_bytes();
+                        if item.verified_answer {
+                            self.truncated
+                                .record_item(group, original_bytes, /*retained*/ 0);
+                            self.truncations.push(TruncationObservation {
+                                source: item.source.clone(),
+                                component: section.id,
+                                original_bytes,
+                                retained_bytes: 0,
+                            });
+                            *item = crate::Budgeted::protected(SectionContent::from(
+                                crate::GuardianRootMessage::IncompleteVerifiedAnswers.render(),
+                            ));
+                            continue;
+                        }
                         truncate_content_to_fit(
                             &mut item.content,
                             maximum.saturating_sub(content_framing_tokens(/*item_count*/ 1)),
@@ -78,11 +91,14 @@ impl ComposedContext {
                         if let Some(source) = &mut item.source {
                             source.complete = false;
                         }
+                        let retained_bytes = item.content.evidence_bytes();
+                        self.truncated
+                            .record_item(group, original_bytes, retained_bytes);
                         self.truncations.push(TruncationObservation {
                             source: item.source.clone(),
                             component: section.id,
                             original_bytes,
-                            retained_bytes: item.content.evidence_bytes(),
+                            retained_bytes,
                         });
                     }
                 }
