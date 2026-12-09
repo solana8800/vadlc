@@ -39,7 +39,23 @@ pub fn build_startup_models(
     installation_id: String,
     factory: Arc<dyn ModelCatalogFactory>,
 ) -> StartupModels {
-    let runtime_auth = RuntimeAuthSlot::default();
+    build_startup_models_with_runtime_auth(
+        config,
+        credentials,
+        installation_id,
+        factory,
+        RuntimeAuthSlot::default(),
+    )
+}
+
+/// Share the host's runtime registration with clients that start before the model catalog.
+pub fn build_startup_models_with_runtime_auth(
+    config: &Config,
+    credentials: Arc<AuthManager>,
+    installation_id: String,
+    factory: Arc<dyn ModelCatalogFactory>,
+    runtime_auth: RuntimeAuthSlot,
+) -> StartupModels {
     let runtime = runtime_for_config(
         &runtime_auth,
         config,
@@ -117,47 +133,61 @@ impl ThreadModelCatalog {
 
     pub(super) fn for_thread(
         &self,
-        config: &Config,
-        credentials: Arc<AuthManager>,
-        runtime: Option<Arc<RuntimeAuthManager>>,
+        provider: &ModelProviderInfo,
+        configured_catalog: Option<&ModelsResponse>,
+        api_key_model_discovery_default: bool,
+        auth: ProviderAuthContext,
         same_owner: bool,
+        originator: &str,
     ) -> SharedModelsManager {
-        let models = config.model_catalog.as_ref().or_else(|| {
+        let models = configured_catalog.or_else(|| {
             self.catalog
                 .as_ref()
-                .filter(|_| self.provider == config.model_provider)
+                .filter(|_| self.matches_catalog_provider(provider))
         });
-        self.for_config(config, models, credentials, runtime, same_owner)
+        let manager = self.for_config(
+            provider,
+            models,
+            api_key_model_discovery_default,
+            auth,
+            same_owner,
+        );
+        manager.for_originator(originator).unwrap_or(manager)
     }
 
     pub(super) fn for_config(
         &self,
-        config: &Config,
+        provider: &ModelProviderInfo,
         models: Option<&ModelsResponse>,
-        credentials: Arc<AuthManager>,
-        runtime: Option<Arc<RuntimeAuthManager>>,
+        api_key_model_discovery_default: bool,
+        auth: ProviderAuthContext,
         same_owner: bool,
     ) -> SharedModelsManager {
-        let runtime = runtime.map(|runtime| (runtime, config.runtime_auth_mode));
-        let api_key_model_discovery_default =
-            config.features.enabled(Feature::ApiKeyModelDiscovery);
         if same_owner
-            && self.runtime_mode == runtime.as_ref().map(|(_, mode)| *mode)
-            && self.provider == config.model_provider
+            && self.runtime_mode == auth.runtime_auth.as_ref().map(|(_, mode)| *mode)
+            && self.matches_catalog_provider(provider)
             && self.catalog.as_ref() == models
             && self.api_key_model_discovery_default == api_key_model_discovery_default
         {
             return Arc::clone(&self.manager);
         }
-        let auth = ProviderAuthContext {
-            credentials,
-            runtime_auth: runtime,
-        };
         self.factory.build(
-            auth.model_provider(config.model_provider.clone()),
+            auth.model_provider(provider.clone()),
             models.cloned(),
             api_key_model_discovery_default,
         )
+    }
+
+    fn matches_catalog_provider(&self, provider: &ModelProviderInfo) -> bool {
+        // Guardian overrides inference transport and retries without changing the catalog.
+        // Keep all other provider fields, including routing and headers, in the comparison.
+        self.provider
+            == ModelProviderInfo {
+                request_max_retries: self.provider.request_max_retries,
+                stream_max_retries: self.provider.stream_max_retries,
+                supports_websockets: self.provider.supports_websockets,
+                ..provider.clone()
+            }
     }
 
     pub(super) fn set_api_key_model_discovery_enabled(&self, enabled: bool) {

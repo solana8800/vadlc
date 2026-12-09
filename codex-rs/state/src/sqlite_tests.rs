@@ -88,11 +88,18 @@ async fn configured_log_directory_is_initialized_on_use_and_retries_after_failur
     // Opening unrelated state must not require the configured logs directory.
     let pool = sqlite.open_read_write_pool(&sqlite.state_db_path()).await?;
     pool.close().await;
+    let runtime = crate::StateRuntime::init(sqlite.clone(), "openai".to_string()).await?;
+    runtime.get_backfill_state().await?;
     assert!(
-        crate::StateRuntime::init(sqlite.clone(), "openai".to_string())
+        runtime
+            .max_log_id(&crate::LogQuery::default())
             .await
             .is_err()
     );
+    assert!(sqlite.goals_db_path().is_file());
+    assert!(sqlite.memories_db_path().is_file());
+    assert!(sqlite.queue_db_path().is_file());
+    runtime.close().await;
     assert!(!fallback_logs_path.exists());
 
     // A failed initialization must remain retryable without replacing the config.
@@ -265,7 +272,8 @@ async fn open_read_write_pool_initializes_fresh_database_settings() -> anyhow::R
         // Hold connections open so the assertions cover lazy pool connections too.
         let mut connections = Vec::new();
         let mut settings = Vec::new();
-        for _ in 0..5 {
+        let connection_count = usize::try_from(pool.options().get_max_connections())?;
+        for _ in 0..connection_count {
             let mut connection = pool.acquire().await?;
             let current: (String, i64, i64) = sqlx::query_as(
                 "SELECT journal_mode, auto_vacuum, synchronous
@@ -284,7 +292,7 @@ async fn open_read_write_pool_initializes_fresh_database_settings() -> anyhow::R
                     SqliteAutoVacuum::Incremental as i64,
                     if nfs { 3 } else { 1 },
                 );
-                5
+                connection_count
             ]
         );
         drop(connections);
@@ -404,7 +412,8 @@ async fn open_read_write_pool_preserves_delete_under_write_lock() -> anyhow::Res
     // Keep each acquired connection open to test connections that the pool initializes later.
     let mut connections = Vec::new();
     let mut settings = Vec::new();
-    for _ in 0..5 {
+    let connection_count = usize::try_from(pool.options().get_max_connections())?;
+    for _ in 0..connection_count {
         let mut connection = pool.acquire().await?;
         let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&mut *connection)
@@ -415,7 +424,7 @@ async fn open_read_write_pool_preserves_delete_under_write_lock() -> anyhow::Res
         settings.push((journal, synchronous));
         connections.push(connection);
     }
-    assert_eq!(settings, vec![("delete".to_string(), 3); 5]);
+    assert_eq!(settings, vec![("delete".to_string(), 3); connection_count]);
     drop(connections);
     sqlx::query("ROLLBACK").execute(&mut *lock_holder).await?;
     drop(lock_holder);

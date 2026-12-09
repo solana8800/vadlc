@@ -1,9 +1,7 @@
 use codex_core::config::Config;
-use codex_features::Feature;
 use codex_features::RuntimeAuthMode;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpClientFactory;
-use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::default_client::RESIDENCY_HEADER_NAME;
 use codex_login::default_client::create_client_with_chatgpt_cookies;
@@ -52,40 +50,6 @@ fn chatgpt_client(factory: HttpClientFactory) -> HttpClient {
         client: client.clone(),
     });
     client
-}
-
-/// Make a GET request to the ChatGPT backend API.
-pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
-    config: &Config,
-    path: String,
-) -> anyhow::Result<T> {
-    // This helper is used by the standalone apply command. Harness callers pass their owner below.
-    // The temporary credential manager does not own account changes.
-    let mut captured_config = config.clone();
-    captured_config.application_network_policy = config
-        .application_network_policy
-        .clone()
-        .for_current_account();
-    let config = &captured_config;
-    if config.features.enabled(Feature::RuntimeAgentInstances) {
-        codex_model_provider::validate_runtime_destination(Some(&config.chatgpt_base_url))?;
-    }
-    let auth_manager =
-        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await?;
-    let runtime = if config.features.enabled(Feature::RuntimeAgentInstances)
-        && codex_runtime_agent_instance::is_openai_api_url(&config.chatgpt_base_url)
-    {
-        let installation_id = codex_core::resolve_installation_id(&config.codex_home).await?;
-        codex_core::build_runtime_auth_manager(config, auth_manager.clone(), &installation_id)
-            .map(|runtime| (runtime, config.runtime_auth_mode))
-    } else {
-        None
-    };
-    let auth = auth_manager
-        .auth()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("ChatGPT auth not available"))?;
-    chatgpt_get_request_with_timeout(config, &auth, runtime.as_ref(), path, /*timeout*/ None).await
 }
 
 pub(crate) async fn chatgpt_get_request_with_timeout<T: DeserializeOwned>(

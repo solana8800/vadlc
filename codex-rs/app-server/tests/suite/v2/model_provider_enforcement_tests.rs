@@ -105,6 +105,7 @@ base_url = "{}/v1"
         .request(|request_id| ClientRequest::ThreadQueueAdd {
             request_id,
             params: ThreadQueueAddParams {
+                responsesapi_client_metadata: None,
                 thread_id: started.thread.id.clone(),
                 input: input.clone(),
                 client_user_message_id: "queued-message".into(),
@@ -141,8 +142,15 @@ base_url = "{}/v1"
     for (method, params) in [
         ("thread/resume", json!({"threadId": started.thread.id})),
         (
+            "account/rateLimits/read",
+            json!({"threadId": started.thread.id}),
+        ),
+        (
             "thread/guardianReview",
-            json!({ "threadId": started.thread.id }),
+            json!({"threadId": started.thread.id, "toolCall": {
+                "type": "function_call", "name": "exec_command", "call_id": "blocked",
+                "arguments": r#"{"cmd":"pwd"}"#,
+            }}),
         ),
         (
             "thread/goal/set",

@@ -33,7 +33,9 @@ pub fn apply_rollout_item(
     match item {
         RolloutItem::SessionMeta(meta_line) => apply_session_meta_from_item(metadata, meta_line),
         RolloutItem::TurnContext(turn_ctx) => apply_turn_context(metadata, turn_ctx),
-        RolloutItem::EventMsg(event) => apply_event_msg(metadata, event),
+        RolloutItem::EventMsg { event, .. } => {
+            apply_event_msg(metadata, event);
+        }
         RolloutItem::ResponseItem(item) => apply_response_item(metadata, &item.item),
         RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. } => {}
@@ -54,21 +56,25 @@ pub fn apply_rollout_item(
 pub fn rollout_item_affects_thread_metadata(item: &RolloutItem) -> bool {
     match item {
         RolloutItem::SessionMeta(_) | RolloutItem::TurnContext(_) => true,
-        RolloutItem::EventMsg(
-            EventMsg::TokenCount(_)
-            | EventMsg::UserMessage(_)
-            | EventMsg::ThreadGoalUpdated(_)
-            | EventMsg::ThreadSettingsApplied(_),
-        ) => true,
-        RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
-            if matches!(
-                event.item,
-                TurnItem::UserMessage(_) | TurnItem::FunctionCallOutput(_)
-            ) =>
+        RolloutItem::EventMsg {
+            event:
+                EventMsg::TokenCount(_)
+                | EventMsg::UserMessage(_)
+                | EventMsg::ThreadGoalUpdated(_)
+                | EventMsg::ThreadSettingsApplied(_),
+            ..
+        } => true,
+        RolloutItem::EventMsg {
+            event: EventMsg::ItemCompleted(event),
+            ..
+        } if matches!(
+            event.item,
+            TurnItem::UserMessage(_) | TurnItem::FunctionCallOutput(_)
+        ) =>
         {
             true
         }
-        RolloutItem::EventMsg(_)
+        RolloutItem::EventMsg { .. }
         | RolloutItem::ResponseItem(_)
         | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }
@@ -133,7 +139,7 @@ fn apply_turn_context(metadata: &mut ThreadMetadata, turn_ctx: &TurnContextItem)
     metadata.model = Some(turn_ctx.model.clone());
     metadata.reasoning_effort = turn_ctx.effort.clone();
     metadata.sandbox_policy =
-        serde_json::to_string(&turn_ctx.permission_profile()).unwrap_or_default();
+        serde_json::to_string(&turn_ctx.permission_profile).unwrap_or_default();
     metadata.approval_mode = enum_to_string(&turn_ctx.approval_policy);
 }
 
@@ -240,7 +246,6 @@ mod tests {
     use codex_protocol::protocol::AskForApproval;
     use codex_protocol::protocol::EventMsg;
     use codex_protocol::protocol::ItemCompletedEvent;
-    use codex_protocol::protocol::SandboxPolicy;
     use codex_protocol::protocol::SessionMeta;
     use codex_protocol::protocol::SessionMetaLine;
     use codex_protocol::protocol::SessionSource;
@@ -588,10 +593,8 @@ mod tests {
                 .expect("absolute parent cwd"),
                 approval_policy: AskForApproval::Never,
                 approvals_reviewer: None,
-                sandbox_policy: SandboxPolicy::DangerFullAccess,
-                permission_profile: None,
+                permission_profile: PermissionProfile::Disabled,
                 active_permission_profile: None,
-                file_system_sandbox_policy: None,
                 model: "gpt-5".to_string(),
                 comp_hash: None,
                 collaboration_mode: None,
@@ -633,10 +636,8 @@ mod tests {
                 .expect("absolute workspace cwd"),
                 approval_policy: AskForApproval::OnRequest,
                 approvals_reviewer: None,
-                sandbox_policy: SandboxPolicy::DangerFullAccess,
-                permission_profile: Some(permission_profile.clone()),
+                permission_profile: permission_profile.clone(),
                 active_permission_profile: None,
-                file_system_sandbox_policy: None,
                 model: "gpt-5".to_string(),
                 comp_hash: None,
                 collaboration_mode: None,
@@ -674,10 +675,8 @@ mod tests {
                     .expect("absolute fallback cwd"),
                 approval_policy: AskForApproval::OnRequest,
                 approvals_reviewer: None,
-                sandbox_policy: SandboxPolicy::new_read_only_policy(),
-                permission_profile: None,
+                permission_profile: PermissionProfile::read_only(),
                 active_permission_profile: None,
-                file_system_sandbox_policy: None,
                 model: "gpt-5".to_string(),
                 comp_hash: None,
                 collaboration_mode: None,
@@ -712,10 +711,8 @@ mod tests {
                 .expect("absolute fallback cwd"),
                 approval_policy: AskForApproval::OnRequest,
                 approvals_reviewer: None,
-                sandbox_policy: SandboxPolicy::new_read_only_policy(),
-                permission_profile: None,
+                permission_profile: PermissionProfile::read_only(),
                 active_permission_profile: None,
-                file_system_sandbox_policy: None,
                 model: "gpt-5".to_string(),
                 comp_hash: None,
                 collaboration_mode: None,
@@ -743,7 +740,10 @@ mod tests {
             ThreadSettingsAppliedEvent {
                 thread_id: None,
                 thread_settings: ThreadSettingsSnapshot {
+                    spawn_environment_ids: None,
+                    spawn_service_tier_override: None,
                     disabled_plugin_ids: Vec::new(),
+                    guardian_retention: None,
                     model: "gpt-5.2-codex".to_string(),
                     model_provider_id: "updated-provider".to_string(),
                     service_tier: None,
@@ -861,7 +861,8 @@ mod tests {
             title: String::new(),
             name: None,
             preview: None,
-            sandbox_policy: "read-only".to_string(),
+            sandbox_policy: serde_json::to_string(&PermissionProfile::read_only())
+                .unwrap_or_default(),
             approval_mode: "on-request".to_string(),
             tokens_used: 1,
             first_user_message: None,

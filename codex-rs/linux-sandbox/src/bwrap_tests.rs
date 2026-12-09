@@ -73,6 +73,33 @@ fn default_policy_with_unreadable_glob(pattern: String) -> FileSystemSandboxPoli
 }
 
 #[test]
+fn proc_self_fd_access_follows_masks_and_the_final_proc_mount() {
+    for (denied, mount_proc, expected) in [
+        ("/proc/cpuinfo", false, ProcAccess::Inherited),
+        ("/proc/self/environ", false, ProcAccess::Inherited),
+        ("/proc/self/fd", false, ProcAccess::Hidden),
+        ("/proc", true, ProcAccess::Fresh),
+    ] {
+        let mut policy = FileSystemSandboxPolicy::read_only();
+        let denied_path = AbsolutePathBuf::from_absolute_path(denied).expect("absolute path");
+        policy.entries.push(FileSystemSandboxEntry::new(
+            denied_path.into(),
+            FileSystemAccessMode::Deny,
+        ));
+        let plan = create_filesystem_args(
+            &policy,
+            Path::new("/"),
+            BwrapOptions {
+                mount_proc,
+                ..Default::default()
+            },
+        )
+        .expect("build mount plan");
+        assert_eq!(plan.proc_self_fd_access, expected, "{denied}");
+    }
+}
+
+#[test]
 fn full_disk_write_full_network_returns_unwrapped_command() {
     let command = vec!["/bin/true".to_string()];
     let args = create_bwrap_command_args(
@@ -845,10 +872,12 @@ fn mounts_dev_before_writable_dev_binds() {
 
 #[test]
 fn non_utf8_daemon_socket_mask_path_is_rejected() {
+    let mut proc_self_fd_access = ProcAccess::Inherited;
     let daemon_directory = PathBuf::from(OsString::from_vec(b"/tmp/codex-daemon-\xff".to_vec()));
     assert!(
-        append_daemon_socket_masks(
+        finish_bind(
             &mut Vec::new(),
+            &mut proc_self_fd_access,
             Path::new("/"),
             &BTreeSet::from([daemon_directory]),
         )
@@ -1505,7 +1534,9 @@ fn unreadable_glob_traversal_errors_fail_closed() {
     let denied = temp.path().join("denied");
     fs::create_dir(&denied).expect("create denied directory");
     fs::set_permissions(&denied, fs::Permissions::from_mode(0o0)).expect("deny traversal");
-    let [result, bounded] = [None, Some(1)].map(|max_depth| {
+    // Keep the denied directory within the scan depth: ignore versions differ
+    // on whether parallel walks report errors at the depth boundary.
+    let results = [None, Some(2)].map(|max_depth| {
         expand_unreadable_globs(
             &[format!("{}/**/*.env", temp.path().display())],
             temp.path(),
@@ -1513,14 +1544,11 @@ fn unreadable_glob_traversal_errors_fail_closed() {
         )
     });
     fs::set_permissions(&denied, fs::Permissions::from_mode(0o700)).expect("restore traversal");
-    let error = result.expect_err("incomplete scans must fail").to_string();
-    assert!(error.contains(&denied.display().to_string()));
-    assert!(error.contains(&io::Error::from_raw_os_error(libc::EACCES).to_string()));
-    assert_eq!(
-        bounded.is_ok(),
-        std::thread::available_parallelism().map_or(1, usize::from) == 1,
-        "rg's serial walk suppresses traversal errors beyond the depth limit",
-    );
+    for result in results {
+        let error = result.expect_err("incomplete scans must fail").to_string();
+        assert!(error.contains(&denied.display().to_string()));
+        assert!(error.contains(&io::Error::from_raw_os_error(libc::EACCES).to_string()));
+    }
 }
 
 #[test]

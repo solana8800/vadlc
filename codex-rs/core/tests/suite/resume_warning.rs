@@ -36,10 +36,8 @@ fn resume_history(
         cwd: config.cwd.clone(),
         approval_policy: config.permissions.approval_policy.value(),
         approvals_reviewer: None,
-        sandbox_policy: config.legacy_sandbox_policy(),
-        permission_profile: None,
+        permission_profile: config.permissions.effective_permission_profile(),
         active_permission_profile: None,
-        file_system_sandbox_policy: None,
         model: previous_model.to_string(),
         comp_hash: None,
         collaboration_mode: None,
@@ -61,6 +59,7 @@ fn resume_history(
             RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
                 turn_attribution: None,
                 turn_id: turn_id.clone(),
+                client_turn_id: None,
                 root_turn_id: None,
                 trace_id: None,
                 started_at: None,
@@ -79,6 +78,7 @@ fn resume_history(
             RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id,
+                client_turn_id: None,
                 last_agent_message: None,
                 error: None,
                 started_at: None,

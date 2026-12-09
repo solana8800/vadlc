@@ -4,11 +4,29 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
-fn text_receipt_preserves_submission_identity() {
+fn receipt_preserves_submission_identity_image_and_app_mention() {
+    let label = "[Image #1]";
     let actual = item_summary(cloud::ItemSummary::UserMessage {
         id: "item-1".into(),
         client_id: Some("submission-1".into()),
-        text: vec!["hello".into(), "world".into()],
+        content: vec![
+            cloud::UserMessageInput::Image {
+                image: cloud::ImageReference::FileId("file-synthetic".into()),
+                detail: Some(cloud::ImageDetail::High),
+            },
+            cloud::UserMessageInput::Text {
+                text: format!("{label} describe"),
+                text_elements: vec![cloud::UserMessageTextElement {
+                    start: 0,
+                    end: label.len(),
+                    placeholder: Some(label.into()),
+                }],
+            },
+            cloud::UserMessageInput::Mention {
+                name: "Example App".into(),
+                path: "app://connector_example".into(),
+            },
+        ],
     });
     assert_eq!(
         actual,
@@ -17,13 +35,25 @@ fn text_receipt_preserves_submission_identity() {
                 id: "item-1".into(),
                 client_id: Some("submission-1".into()),
                 content: vec![
-                    protocol::UserInput::Text {
-                        text: "hello".into(),
-                        text_elements: Vec::new()
+                    protocol::UserInput::Image {
+                        image: protocol::ImageReference::File {
+                            file_id: "file-synthetic".into(),
+                        },
+                        detail: Some(ImageDetail::High),
                     },
                     protocol::UserInput::Text {
-                        text: "world".into(),
-                        text_elements: Vec::new()
+                        text: format!("{label} describe"),
+                        text_elements: vec![protocol::TextElement::new(
+                            protocol::ByteRange {
+                                start: 0,
+                                end: label.len(),
+                            },
+                            Some(label.into()),
+                        )],
+                    },
+                    protocol::UserInput::Mention {
+                        name: "Example App".into(),
+                        path: "app://connector_example".into(),
                     },
                 ],
             },
@@ -32,10 +62,11 @@ fn text_receipt_preserves_submission_identity() {
 }
 
 #[test]
-fn completed_reply_preserves_the_full_text_questions_and_timestamp() -> Result<()> {
+fn completed_reply_preserves_the_full_text_phase_questions_and_timestamp() -> Result<()> {
     let item = cloud::ItemSummary::AgentMessage {
         id: "reply".into(),
         text: "Choose one".into(),
+        phase: Some(cloud::AgentMessagePhase::FinalAnswer),
         questions: Some(vec![cloud::AgentQuestion {
             title: "Which?".into(),
             options: Some(vec!["One".into(), "Two".into()]),
@@ -57,9 +88,10 @@ fn completed_reply_preserves_the_full_text_questions_and_timestamp() -> Result<(
             "thread".into(),
             "turn".into(),
             protocol::ThreadItemPayload::AgentMessage {
+                moderation: None,
                 id: "reply".into(),
                 text: "Choose one".into(),
-                phase: None,
+                phase: Some(MessagePhase::FinalAnswer),
                 memory_citation: None,
                 delivery: None,
                 questions: Some(vec![protocol::AsyncUserInputQuestion {
@@ -70,6 +102,32 @@ fn completed_reply_preserves_the_full_text_questions_and_timestamp() -> Result<(
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 45
         )
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_completion_status_still_finishes_the_matching_turn() -> Result<()> {
+    let summary = cloud::TurnSummary {
+        id: "turn".into(),
+        status: cloud::TurnStatus::Unknown(99),
+        started_at: Some(1),
+        completed_at: Some(2),
+        duration_ms: Some(1_000),
+        error: None,
+    };
+    let update = cloud::TranscriptUpdate::TurnCompleted(summary);
+    let Some(protocol::ServerNotification::TurnCompleted(actual)) =
+        transcript("thread".into(), update)?
+    else {
+        panic!("expected a terminal turn notification");
+    };
+    assert_eq!(actual.thread_id, "thread");
+    assert_eq!(actual.turn.id, "turn");
+    assert_eq!(actual.turn.status, protocol::TurnStatus::Failed);
+    assert_eq!(
+        actual.turn.error.unwrap().message,
+        "The cloud returned an unsupported turn status."
     );
     Ok(())
 }

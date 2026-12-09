@@ -1,20 +1,21 @@
 //! Background model warmup shared by startup and idle-thread resume.
 //! One scheduled task owns the prepared client session until the next regular
 //! turn consumes it; shutdown and turn cancellation use the same handoff.
+//! Warmup settings are captured when the worker constructs its turn.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use futures::FutureExt;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
+use tracing::Span;
 use tracing::info;
+use tracing::info_span;
 use tracing::instrument;
-use tracing::trace_span;
 use tracing::warn;
 
 use crate::client::ModelClientSession;
@@ -27,23 +28,39 @@ use codex_features::Feature;
 use codex_otel::STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC;
 use codex_otel::STARTUP_PREWARM_DURATION_METRIC;
 use codex_otel::SessionTelemetry;
+use codex_otel::SpanLink;
+use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
-use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::SubAgentSource;
+use futures::FutureExt;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) enum PrewarmInput {
     Base,
     History,
+    Restoring(tokio::sync::oneshot::Receiver<crate::context_manager::ContextManager>),
 }
 
 impl PrewarmInput {
-    fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             Self::Base => "base",
             Self::History => "history",
+            Self::Restoring(_) => "restored_history",
         }
+    }
+
+    async fn take_restored_history(
+        &mut self,
+    ) -> CodexResult<Option<crate::context_manager::ContextManager>> {
+        let Self::Restoring(history) = self else {
+            return Ok(None);
+        };
+        let snapshot = history.await.map_err(|_| {
+            CodexErr::Fatal("thread initialization ended before history was restored".into())
+        })?;
+        *self = Self::Base;
+        Ok(Some(snapshot))
     }
 }
 
@@ -51,6 +68,7 @@ pub(crate) struct SessionStartupPrewarmHandle {
     task: AbortOnDropHandle<CodexResult<ModelClientSession>>,
     started_at: Instant,
     timeout: Duration,
+    producer_span_link: Option<SpanLink>,
 }
 
 pub(crate) enum SessionStartupPrewarmResolution {
@@ -67,11 +85,13 @@ impl SessionStartupPrewarmHandle {
         task: JoinHandle<CodexResult<ModelClientSession>>,
         started_at: Instant,
         timeout: Duration,
+        producer_span_link: Option<SpanLink>,
     ) -> Self {
         Self {
             task: AbortOnDropHandle::new(task),
             started_at,
             timeout,
+            producer_span_link,
         }
     }
 
@@ -80,7 +100,7 @@ impl SessionStartupPrewarmHandle {
         let _ = self.task.await;
     }
 
-    #[instrument(name = "startup_prewarm.resolve", level = "trace", skip_all)]
+    #[instrument(name = "startup_prewarm.resolve", level = "info", skip_all)]
     async fn resolve(
         self,
         session_telemetry: &SessionTelemetry,
@@ -91,9 +111,13 @@ impl SessionStartupPrewarmHandle {
             mut task,
             started_at,
             timeout,
+            producer_span_link,
         } = self;
         let age_at_first_turn = started_at.elapsed();
         let remaining = timeout.saturating_sub(age_at_first_turn);
+        if let Some(producer_span_link) = producer_span_link {
+            producer_span_link.add_to(&Span::current());
+        }
 
         let resolution = if task.is_finished() {
             Self::resolution_from_join_result(task.await, started_at)
@@ -256,6 +280,15 @@ impl Session {
         let session_telemetry = self.services.session_telemetry.clone();
         let started_at = Instant::now();
         let startup_prewarm_session = Arc::clone(self);
+        let input_label = input.as_str();
+        let prewarm_span = info_span!(
+            "startup_prewarm",
+            otel.name = "startup_prewarm",
+            thread.id = %self.thread_id(),
+            prewarm.input = input_label,
+        );
+        // Capture before or_current() can substitute the startup request span.
+        let producer_span_link = SpanLink::capture(&prewarm_span);
         let startup_prewarm = tokio::spawn(
             async move {
                 let result = schedule_startup_prewarm_inner(startup_prewarm_session, input).await;
@@ -268,21 +301,17 @@ impl Session {
                 session_telemetry.record_duration(
                     STARTUP_PREWARM_DURATION_METRIC,
                     started_at.elapsed(),
-                    &[("status", status), ("input", input.as_str())],
+                    &[("status", status), ("input", input_label)],
                 );
                 result
             }
-            .instrument(trace_span!(
-                "startup_prewarm",
-                otel.name = "startup_prewarm",
-                thread.id = %self.thread_id(),
-                prewarm.input = input.as_str(),
-            )),
+            .instrument(prewarm_span.or_current()),
         );
         state.set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
             startup_prewarm,
             started_at,
             websocket_connect_timeout,
+            producer_span_link,
         ));
     }
 
@@ -305,7 +334,7 @@ impl Session {
 
 async fn schedule_startup_prewarm_inner(
     session: Arc<Session>,
-    input: PrewarmInput,
+    mut input: PrewarmInput,
 ) -> CodexResult<ModelClientSession> {
     let prewarm_started_at = Instant::now();
     let mut client_session = session.services.model_client.new_session();
@@ -342,12 +371,14 @@ async fn schedule_startup_prewarm_inner(
     let preconnect_model_info = Arc::clone(startup_turn_context.model_info());
     // Spawned subagents inherit the root's selection, with the same feature and model filtering
     // that capture applies to the actual request.
-    let preconnect_service_tier = if matches!(
-        startup_turn_context.session_source,
-        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
-    ) {
+    let inherits_root_service_tier = session.inherits_root_service_tier(&startup_turn_context);
+    let preconnect_service_tier = if inherits_root_service_tier {
         crate::session::get_service_tier(
-            session.services.agent_control.service_tier(),
+            crate::agent::host::service_tier(
+                &session,
+                startup_turn_context.initial_settings.service_tier.clone(),
+            )
+            .await,
             &session.features(),
             &preconnect_model_info,
         )
@@ -372,49 +403,62 @@ async fn schedule_startup_prewarm_inner(
         context_window_id,
     );
     // Start the handshake with the expected route while capturing tools for generate=false.
-    let (step_context, ()) = tokio::try_join!(
-        async {
-            let built_tools_started_at = Instant::now();
-            let step_context = session
-                .capture_step_context(
-                    Arc::clone(&startup_turn_context),
-                    &startup_cancellation_token,
-                )
-                .await?;
-            startup_turn_context.session_telemetry.record_startup_phase(
-                "startup_prewarm_build_tools",
-                built_tools_started_at.elapsed(),
-                /*status*/ None,
-            );
-            Ok(step_context)
-        },
-        client_session.preconnect_websocket(
-            &preconnect_model_info,
-            preconnect_service_tier,
-            &startup_turn_context.session_telemetry,
-            &handshake_metadata,
-        ),
-    )?;
+    let prepare = async {
+        tokio::try_join!(
+            async {
+                let started = Instant::now();
+                let step = session
+                    .capture_step_context(
+                        Arc::clone(&startup_turn_context),
+                        &startup_cancellation_token,
+                    )
+                    .await?;
+                startup_turn_context.session_telemetry.record_startup_phase(
+                    "startup_prewarm_build_tools",
+                    started.elapsed(),
+                    /*status*/ None,
+                );
+                CodexResult::Ok(step)
+            },
+            async {
+                client_session
+                    .preconnect_websocket(
+                        &preconnect_model_info,
+                        preconnect_service_tier,
+                        &startup_turn_context.session_telemetry,
+                        &handshake_metadata,
+                    )
+                    .await?;
+                Ok(())
+            }
+        )
+    };
+    let (step_context, ()) = prepare.await?;
+    input.take_restored_history().await?;
     let build_prompt_started_at = Instant::now();
-    let prompt_input = match input {
-        PrewarmInput::Base => Vec::new(),
-        PrewarmInput::History => {
-            // Use the same history projection and tool metadata as a sampling request.
-            // The real turn still checks this prefix before reusing the prepared response.
-            let mut history = session
-                .clone_history()
-                .await
-                .for_prompt(
-                    &step_context.settings.model_info.input_modalities,
-                    session.services.image_store.as_ref(),
-                )
-                .await;
-            session
-                .services
-                .executed_tool_calls
-                .attach_to_prompt(&mut history, &mut HashMap::new());
-            history
+    let prompt_input = if matches!(input, PrewarmInput::History) {
+        let snapshot = session.clone_history().await;
+        let durations = Arc::clone(&snapshot.file_audio_durations);
+        let mut history = snapshot
+            .for_prompt(
+                &step_context.settings.model_info.input_modalities,
+                session.services.image_store.as_ref(),
+            )
+            .await;
+        if crate::compact_audio::applies(
+            &step_context.turn,
+            &step_context.settings.model_info.input_modalities,
+        ) && crate::compact_audio::request_exceeds_budget(&history, &durations)
+        {
+            return Ok(client_session);
         }
+        session
+            .services
+            .executed_tool_calls
+            .attach_to_prompt(&mut history, &mut HashMap::new());
+        history
+    } else {
+        Vec::new()
     };
     let startup_prompt = build_prompt(
         prompt_input,
@@ -440,7 +484,7 @@ async fn schedule_startup_prewarm_inner(
     // Prewarm establishes the request baseline before the first turn can change effort.
     client_session
         .prewarm_websocket(
-            &startup_prompt,
+            &Arc::new(startup_prompt),
             &step_context.settings.model_info,
             &step_context.session_telemetry,
             session
@@ -458,3 +502,7 @@ async fn schedule_startup_prewarm_inner(
     );
     Ok(client_session)
 }
+
+#[cfg(test)]
+#[path = "startup_prewarm_tests.rs"]
+mod tests;

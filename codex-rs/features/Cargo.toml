@@ -14,7 +14,7 @@ workspace = true
 
 [dependencies]
 codex-http-client = { workspace = true }
-codex-network-proxy = { workspace = true }
+codex-network-policy-types = { workspace = true }
 codex-protocol = { workspace = true }
 codex-utils-redacted-string = { workspace = true }
 schemars = { workspace = true }

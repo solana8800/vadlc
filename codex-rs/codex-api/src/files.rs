@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use crate::AuthProvider;
 use bytes::Bytes;
-use codex_http_client::HttpResponse;
 use codex_http_client::RequestBuilder;
 use codex_http_client::RouteAwareClientPool;
 use codex_http_client::RouteAwareRequestError;
@@ -29,6 +28,7 @@ const OPENAI_FILE_USE_CASE: &str = "codex";
 
 #[derive(Debug)]
 pub struct HostedFileUploadContext {
+    pub thread_id: Option<String>,
     pub connector_id: String,
     pub action_name: String,
     pub model: String,
@@ -158,7 +158,7 @@ where
         "use_case": OPENAI_FILE_USE_CASE,
     });
     let request = authorized_request(client_pool, auth, Method::POST, &create_url).await?;
-    let create_request = match hosted_upload {
+    let mut create_request = match hosted_upload {
         Some(context) => serde_json::json!({
             "file_name": file_name.as_str(),
             "file_size": file_size_bytes,
@@ -169,6 +169,9 @@ where
         }),
         None => create_request,
     };
+    if let Some(thread_id) = hosted_upload.and_then(|context| context.thread_id.as_ref()) {
+        create_request["codex_thread_id"] = serde_json::Value::String(thread_id.clone());
+    }
     let create_response = request
         .json(&create_request)
         .send()
@@ -268,9 +271,15 @@ where
             Ok(response) => {
                 let upload_status = response.status();
                 status = Some(upload_status.to_string());
-                cloudflare_ray_id = upload_response_header(&response, "cf-ray");
-                azure_request_id = upload_response_header(&response, "x-ms-request-id");
-                azure_error_code = upload_response_header(&response, "x-ms-error-code");
+                let headers = response.codex_headers();
+                cloudflare_ray_id = headers.cf_ray().unwrap_or("missing").to_owned();
+                azure_request_id = headers.ms_request_id().unwrap_or("missing").to_owned();
+                azure_error_code = response
+                    .headers()
+                    .get("x-ms-error-code")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("missing")
+                    .to_owned();
                 if upload_status.is_success() {
                     if attempt > 1 {
                         tracing::event!(
@@ -456,15 +465,6 @@ async fn authorized_request(
         .headers(headers))
 }
 
-fn upload_response_header(response: &HttpResponse, header: &str) -> String {
-    response
-        .headers()
-        .get(header)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("missing")
-        .to_string()
-}
-
 fn blob_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     if let Some(delay) = headers
         .get("x-ms-retry-after-ms")
@@ -636,6 +636,7 @@ mod tests {
             "file_name": "report.pdf",
             "file_size": 8,
             "use_case": "codex",
+            "codex_thread_id": "00000000-0000-0000-0000-000000000001",
             "codex_connector_id": "library",
             "codex_action_name": "create_library_file",
             "codex_model": "gpt-work",
@@ -677,6 +678,7 @@ mod tests {
             .await;
 
         let hosted_upload = HostedFileUploadContext {
+            thread_id: Some("00000000-0000-0000-0000-000000000001".to_string()),
             connector_id: "library".to_string(),
             action_name: "create_library_file".to_string(),
             model: "gpt-work".to_string(),
@@ -702,12 +704,21 @@ mod tests {
     async fn upload_hosted_app_preserves_empty_finalization_for_older_servers() {
         let server = MockServer::start().await;
         let hosted_upload = HostedFileUploadContext {
+            thread_id: None,
             connector_id: "library".to_string(),
             action_name: "create_library_file".to_string(),
             model: "gpt-work".to_string(),
         };
         Mock::given(method("POST"))
             .and(path("/backend-api/files"))
+            .and(body_json(serde_json::json!({
+                "file_name": "report.pdf",
+                "file_size": 8,
+                "use_case": "codex",
+                "codex_connector_id": "library",
+                "codex_action_name": "create_library_file",
+                "codex_model": "gpt-work",
+            })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "file_id": "file_pdf",
                 "upload_url": format!("{}/upload/file_pdf", server.uri()),

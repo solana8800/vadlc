@@ -79,12 +79,22 @@ pub struct ThreadSnapshot {
     pub thread_source: Option<String>,
     pub agent_nickname: Option<String>,
     pub agent_role: Option<String>,
+    pub git_info: Option<GitInfo>,
     pub name: Option<String>,
     pub environments: Option<Vec<ThreadEnvironment>>,
     /// Activation deliberately excludes turns; callers page history separately.
     pub turns: [(); 0],
     #[serde(skip)]
     raw_protobuf: Bytes,
+}
+
+/// Optional repository metadata associated with a cloud conversation.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitInfo {
+    pub branch: Option<String>,
+    pub origin_url: Option<String>,
+    pub sha: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -239,7 +249,7 @@ impl Client {
     ///
     /// This is a mutation-capable RPC and is never retried. A timeout or disconnect
     /// can leave the thread loaded even though the caller did not receive settings.
-    /// Local rejection sends nothing; errors after dispatch leave the outcome unknown.
+    /// An explicit archived-thread rejection identifies a conversation that must be unarchived.
     pub async fn activate(&self, thread_id: &str) -> Result<ThreadActivation, MutationError> {
         if thread_id.trim().is_empty() {
             return Err(MutationError::InvalidRequest);
@@ -252,7 +262,27 @@ impl Client {
                 },
                 "/oaiproto.codex_app_server_backend.ThreadService/UpdateConfig",
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if let MutationError::OutcomeUnknown(Error::Rpc(status)) = &error
+                    && let Ok(details) = wire::ProtocolError::decode(status.details.clone())
+                    && let Some(prost_types::value::Kind::StructValue(data)) =
+                        details.data.and_then(|value| value.kind)
+                {
+                    let string = |key: &str| match data.fields.get(key)?.kind.as_ref()? {
+                        prost_types::value::Kind::StringValue(value) => Some(value.as_str()),
+                        _ => None,
+                    };
+                    if string("errorType") == Some("thread_archived")
+                        && string("threadId") == Some(thread_id)
+                    {
+                        return MutationError::ThreadArchived {
+                            thread_id: thread_id.to_owned(),
+                        };
+                    }
+                }
+                error
+            })?;
         let response = wire::UpdateConfigResponse::decode(bytes)
             .map_err(|_| MutationError::OutcomeUnknown(Error::InvalidResponse))?;
         let settings =
@@ -343,6 +373,11 @@ impl ThreadSnapshot {
             thread_source: thread.thread_source,
             agent_nickname: thread.agent_nickname,
             agent_role: thread.agent_role,
+            git_info: thread.git_info.map(|git_info| GitInfo {
+                branch: git_info.branch,
+                origin_url: git_info.origin_url,
+                sha: git_info.sha,
+            }),
             name: thread.name,
             environments: thread
                 .environments
